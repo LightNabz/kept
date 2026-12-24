@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """kept: if you ain't keep it, you ain't need it."""
-import argparse, json, os, subprocess, sys, time, tomllib
+import argparse, glob, json, os, subprocess, sys, time, tomllib
 from pathlib import Path
 
 DIARY = Path(os.environ.get("KEPT_DIARY", "/etc/kept/system.toml"))
@@ -127,16 +127,73 @@ def pacnews():
     return {str(f): f.stat().st_mtime for f in Path("/etc").rglob("*.pacnew")}
 
 
+def recover():
+    """A leftover pending file means the last update got interrupted."""
+    pending = LOCK.with_suffix(".pending")
+    if not pending.exists():
+        return
+    lock, now = json.loads(pending.read_text()), versions()
+    if lock["packages"] == now:
+        pending.unlink()
+    else:
+        pending.write_text(json.dumps({**lock, "after": now}, indent=1))
+        pending.replace(LOCK)
+
+
+def cached(dirs, name, version):
+    pattern = glob.escape(f"{name}-{version}-") + "*.pkg.tar.*"
+    for d in dirs:
+        for f in sorted(Path(d).glob(pattern)):
+            if f.suffix != ".sig":
+                return str(f)
+
+
+def cmd_back(args):
+    recover()
+    if not LOCK.exists():
+        die("nothing to go back to")
+    lock = json.loads(LOCK.read_text())
+    if "after" not in lock:
+        die("this lock is from the older kept, run up again after an update")
+    before, after, now = lock["packages"], lock["after"], versions()
+
+    # only what that update changed, and only if it ain't reverted already
+    todo = sorted(n for n in before.keys() | after.keys()
+                  if before.get(n) != after.get(n) and now.get(n) != before.get(n))
+    moved = [n for n in todo if now.get(n) not in (after.get(n), None)]
+    if moved:
+        die(f"changed again since that update, not touching: {', '.join(moved)}")
+
+    dirs = subprocess.run(["pacman-conf", "CacheDir"], capture_output=True,
+                          text=True).stdout.split() or ["/var/cache/pacman/pkg"]
+    files = {n: cached(dirs, n, before[n]) for n in todo if n in before}
+    missing = [f"{n} {before[n]}" for n, f in files.items() if not f]
+    if missing:
+        die("not in cache, nothing changed: " + ", ".join(missing))
+    new = [n for n in todo if n not in before]
+
+    for name in todo:
+        print(f"  {name}: {now.get(name, 'gone')} -> {before.get(name, 'removed')}")
+    if files:
+        pacman("-U", "--", *files.values())
+        deps = [n for n in files if n not in now and n in lock["deps"]]
+        if deps:
+            pacman("-D", "-q", "--asdeps", "--", *deps)
+    leftover = sorted(set(new) & versions().keys())
+    if leftover:
+        pacman("-R", "--", *leftover)
+    LOCK.unlink()
+    print("back to before the last update")
+
+
 def cmd_up(args):
     load()  # stop early if the diary is missing or broken
     pending = LOCK.with_suffix(".pending")
-    # a leftover pending file means the last update got interrupted
-    if pending.exists() and json.loads(pending.read_text())["packages"] != versions():
-        pending.replace(LOCK)
+    recover()
     before, old_pacnews = versions(), pacnews()
-    pending.write_text(json.dumps({"date": time.strftime("%Y-%m-%d %H:%M"),
-                                   "diary": DIARY.read_text(),
-                                   "packages": before}, indent=1))
+    lock = {"date": time.strftime("%Y-%m-%d %H:%M"), "packages": before,
+            "deps": sorted(query("-Qqd"))}
+    pending.write_text(json.dumps(lock, indent=1))
     try:
         pacman("-Syu")
     finally:
@@ -145,6 +202,7 @@ def cmd_up(args):
         if after == before:
             pending.unlink()
         else:
+            pending.write_text(json.dumps({**lock, "after": after}, indent=1))
             pending.replace(LOCK)
             for name in sorted(before.keys() | after.keys()):
                 old, new = before.get(name), after.get(name)
@@ -207,6 +265,7 @@ def main():
             s.add_argument("--why", default="")
     sub.add_parser("sweep", help="remove everything on probation")
     sub.add_parser("up", help="update everything, remember the old state")
+    sub.add_parser("back", help="undo the last update")
     sub.add_parser("diff", help="show drift, change nothing")
     sub.add_parser("hook")
     args = p.parse_args()
@@ -214,7 +273,7 @@ def main():
     if args.cmd != "diff" and os.geteuid() != 0 and "KEPT_DIARY" not in os.environ:
         die(f"needs root: sudo kept {args.cmd}")
     commands = {"init": cmd_init, "keep": cmd_keep, "drop": cmd_drop,
-                "diff": cmd_diff, "sweep": cmd_sweep, "up": cmd_up, "hook": cmd_hook,
+                "diff": cmd_diff, "sweep": cmd_sweep, "up": cmd_up, "back": cmd_back, "hook": cmd_hook,
                 "add": lambda a: install(a, "keep"), "try": lambda a: install(a, "try")}
     commands[args.cmd](args)
 
