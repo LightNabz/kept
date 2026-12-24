@@ -73,6 +73,9 @@ fn elevated(program: &str) -> Command {
 
 /// paru or yay, whichever is installed.
 fn helper() -> Option<&'static str> {
+    if is_root() {
+        return None; // AUR builds refuse root
+    }
     let path = env::var_os("PATH")?;
     ["paru", "yay"].into_iter().find(|h| env::split_paths(&path).any(|d| d.join(h).is_file()))
 }
@@ -324,7 +327,7 @@ fn install(p: &Paths, args: Packages, trial: bool) -> Result {
             repo.push(name.clone());
             continue;
         }
-        let h = helper().ok_or_else(|| format!("'{name}' ain't a repo package, AUR needs paru or yay"))?;
+        let h = helper().ok_or_else(|| format!("'{name}' ain't a repo package, AUR needs paru or yay, and a non-root user"))?;
         if !output(h, &["-Si", "--aur", "--", name])?.status.success() {
             return Err(format!("'{name}' ain't in the repos or the AUR").into());
         }
@@ -445,7 +448,7 @@ fn up(p: &Paths) -> Result {
     }
     let h = helper();
     if h.is_none() && !foreign.is_empty() {
-        println!("no paru or yay, updating repo packages only");
+        println!("no AUR helper usable (missing, or running as root), updating repo packages only");
     }
     write_state(&p.pending, &serde_json::to_string_pretty(&lock)?)?;
     // Ctrl-C still stops pacman, but we stay alive to record what changed
@@ -682,11 +685,6 @@ fn run(cmd: Cmd) -> Result {
 
 fn main() {
     let cli = Cli::parse();
-    // AUR helpers refuse root; only the pacman hook runs as root
-    if is_root() && !matches!(cli.cmd, Cmd::Diff | Cmd::Hook) && env::var_os("KEPT_DIARY").is_none() {
-        eprintln!("kept: run it as your normal user, it calls sudo when needed");
-        std::process::exit(1);
-    }
     if let Err(e) = run(cli.cmd) {
         eprintln!("kept: {e}");
         std::process::exit(1);

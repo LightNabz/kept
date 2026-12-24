@@ -83,6 +83,7 @@ class Kept(unittest.TestCase):
         self.run_kept("add", "ghost", ok=False)
 
     @unittest.skipIf(BIN.endswith("/kept") and "target" not in BIN, "Python has no AUR support")
+    @unittest.skipIf(os.geteuid() == 0, "AUR is off as root")
     def test_aur_add_try_back(self):
         self.run_kept("add", "brave-bin", "--why", "browser")
         self.assertEqual(self.diary()["aur"]["brave-bin"], "browser")
