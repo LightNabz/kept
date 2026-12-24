@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""kept: if you ain't keep it, you ain't need it."""
+import argparse, json, os, subprocess, sys, tomllib
+from pathlib import Path
+
+DIARY = Path(os.environ.get("KEPT_DIARY", "/etc/kept/system.toml"))
+SECTIONS = ("keep", "aur", "try", "unsorted")
+
+
+def die(msg):
+    sys.exit(f"kept: {msg}")
+
+
+def query(*flags):
+    out = subprocess.run(["pacman", *flags], capture_output=True, text=True)
+    # pacman -Q exits 1 with no output when nothing matches
+    if out.returncode and out.stderr.strip():
+        die(out.stderr.strip())
+    return set(out.stdout.split())
+
+
+def pacman(*args):
+    # KEPT_RUNNING tells our own hook to stay quiet
+    env = {**os.environ, "KEPT_RUNNING": "1"}
+    if subprocess.run(["pacman", *args], env=env).returncode:
+        die("pacman didn't finish, diary unchanged")
+
+
+def load():
+    if not DIARY.exists():
+        die("no diary yet, run: sudo kept init")
+    try:
+        data = tomllib.loads(DIARY.read_text())
+    except tomllib.TOMLDecodeError as e:
+        die(f"diary is broken: {e}")
+    return {s: dict(data.get(s, {})) for s in SECTIONS}
+
+
+def save(diary):
+    lines = []
+    for section in SECTIONS:
+        lines.append(f"[{section}]")
+        for name, why in sorted(diary[section].items()):
+            q = lambda s: json.dumps(s, ensure_ascii=False)
+            lines.append(f"{q(name)} = {q(why)}")
+        lines.append("")
+    DIARY.parent.mkdir(parents=True, exist_ok=True)
+    tmp = DIARY.with_suffix(".tmp")
+    tmp.write_text("\n".join(lines))
+    tmp.chmod(0o644)
+    tmp.replace(DIARY)
+
+
+def forget(diary, name):
+    old = [diary[s].pop(name) for s in SECTIONS if name in diary[s]]
+    return old[0] if old else ""
+
+
+def cmd_init(args):
+    if DIARY.exists():
+        die(f"{DIARY} already exists, not overwriting your lore")
+    diary = {s: {} for s in SECTIONS}
+    diary["keep"] = dict.fromkeys(query("-Qqen"), "")
+    diary["aur"] = dict.fromkeys(query("-Qqem"), "")  # any non-repo package
+    save(diary)
+    print(f"adopted {len(diary['keep'])} repo + {len(diary['aur'])} foreign packages")
+
+
+def install(args, section):
+    diary = load()
+    for name in args.packages:
+        if subprocess.run(["pacman", "-Si", "--", name], capture_output=True).returncode:
+            die(f"'{name}' ain't a repo package (AUR and groups not supported in v0)")
+    pacman("-S", "--needed", "--", *args.packages)
+    pacman("-D", "--asexplicit", "--", *args.packages)
+    for name in args.packages:
+        old = forget(diary, name)
+        diary[section][name] = args.why or old
+    save(diary)
+
+
+def cmd_keep(args):
+    diary = load()
+    foreign = query("-Qqm")
+    installed = query("-Qq")
+    for name in args.packages:
+        if name not in installed:
+            die(f"'{name}' ain't installed, use: sudo kept add {name}")
+    pacman("-D", "--asexplicit", "--", *args.packages)
+    for name in args.packages:
+        old = forget(diary, name)
+        diary["aur" if name in foreign else "keep"][name] = args.why or old
+    save(diary)
+
+
+def cmd_drop(args):
+    diary = load()
+    present = sorted(query("-Qq") & set(args.packages))
+    if present:
+        pacman("-Rs", "--", *present)  # pacman shows the list and asks first
+    for name in args.packages:
+        forget(diary, name)
+    save(diary)
+
+
+def cmd_sweep(args):
+    diary = load()
+    if not diary["try"]:
+        print("nothing on probation. no cap")
+        return
+    present = sorted(query("-Qq") & set(diary["try"]))
+    if present:
+        pacman("-Rs", "--", *present)  # pacman shows the list and asks first
+    diary["try"] = {}
+    save(diary)
+
+
+def cmd_diff(args):
+    diary = load()
+    explicit = query("-Qqe")
+    written = set().union(*(diary[s] for s in SECTIONS))
+    report = {
+        "on probation (try)": set(diary["try"]) & explicit,
+        "unsorted": (set(diary["unsorted"]) | (explicit - written)) & explicit,
+        "in diary, not installed": written - explicit,
+    }
+    for title, names in report.items():
+        if names:
+            print(f"{title}:")
+            for name in sorted(names):
+                print(f"  {name}")
+    if not any(report.values()):
+        print("diary matches reality. no cap")
+
+
+def cmd_hook(args):
+    """Called by pacman with changed package names on stdin."""
+    if os.environ.get("KEPT_RUNNING") or not DIARY.exists():
+        return
+    targets = set(sys.stdin.read().split())
+    diary = load()
+    explicit = query("-Qqe")
+    written = set().union(*(diary[s] for s in SECTIONS))
+    new = sorted(targets & explicit - written)
+    gone = targets & set(diary["unsorted"]) - explicit
+    for name in new:
+        diary["unsorted"][name] = ""
+        print(f"kept: {name} ain't in the diary 👀  (sudo kept keep {name})")
+    for name in gone:
+        del diary["unsorted"][name]
+    if new or gone:
+        save(diary)
+
+
+def main():
+    p = argparse.ArgumentParser(prog="kept", description=__doc__)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("init", help="adopt the current system")
+    for name, text in (("add", "install and keep"), ("try", "install on probation"),
+                       ("keep", "keep an installed package"), ("drop", "remove")):
+        s = sub.add_parser(name, help=text)
+        s.add_argument("packages", nargs="+")
+        if name != "drop":
+            s.add_argument("--why", default="")
+    sub.add_parser("sweep", help="remove everything on probation")
+    sub.add_parser("diff", help="show drift, change nothing")
+    sub.add_parser("hook")
+    args = p.parse_args()
+
+    if args.cmd != "diff" and os.geteuid() != 0 and "KEPT_DIARY" not in os.environ:
+        die(f"needs root: sudo kept {args.cmd}")
+    commands = {"init": cmd_init, "keep": cmd_keep, "drop": cmd_drop,
+                "diff": cmd_diff, "sweep": cmd_sweep, "hook": cmd_hook,
+                "add": lambda a: install(a, "keep"), "try": lambda a: install(a, "try")}
+    commands[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

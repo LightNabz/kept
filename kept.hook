@@ -1,0 +1,11 @@
+[Trigger]
+Operation = Install
+Operation = Remove
+Type = Package
+Target = *
+
+[Action]
+Description = kept is taking notes...
+When = PostTransaction
+Exec = /usr/bin/kept hook
+NeedsTargets
