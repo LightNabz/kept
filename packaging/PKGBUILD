@@ -2,11 +2,12 @@ pkgname=kept-git
 pkgver=r6.c74c5e4
 pkgrel=1
 pkgdesc="A diary for the packages on your Arch box"
-arch=('any')
+arch=('x86_64' 'aarch64')
 url="https://github.com/LightNabz/kept"
 license=('unknown')
-depends=('pacman' 'python')
-makedepends=('git')
+depends=('pacman' 'gcc-libs' 'sudo')
+optdepends=('paru: AUR support' 'yay: AUR support')
+makedepends=('git' 'cargo' 'python')
 provides=('kept')
 conflicts=('kept')
 source=("git+$url.git")
@@ -17,8 +18,18 @@ pkgver() {
   printf 'r%s.%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
 }
 
+build() {
+  cd kept
+  cargo build --release --locked
+}
+
+check() {
+  cd kept
+  KEPT_BIN=target/release/kept python tests/behaviour.py
+}
+
 package() {
   cd kept
-  install -Dm755 kept "$pkgdir/usr/bin/kept"
+  install -Dm755 target/release/kept "$pkgdir/usr/bin/kept"
   install -Dm644 kept.hook "$pkgdir/usr/share/libalpm/hooks/90-kept.hook"
 }
