@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """kept: if you ain't keep it, you ain't need it."""
-import argparse, json, os, subprocess, sys, tomllib
+import argparse, json, os, subprocess, sys, time, tomllib
 from pathlib import Path
 
 DIARY = Path(os.environ.get("KEPT_DIARY", "/etc/kept/system.toml"))
+LOCK = DIARY.with_name("kept.lock")  # state from before the last update
 SECTIONS = ("keep", "aur", "try", "unsorted")
 
 
@@ -115,6 +116,46 @@ def cmd_sweep(args):
     save(diary)
 
 
+def versions():
+    out = subprocess.run(["pacman", "-Q"], capture_output=True, text=True)
+    if out.returncode:
+        die(out.stderr.strip() or "can't list packages")
+    return dict(line.split() for line in out.stdout.splitlines())
+
+
+def pacnews():
+    return {str(f): f.stat().st_mtime for f in Path("/etc").rglob("*.pacnew")}
+
+
+def cmd_up(args):
+    load()  # stop early if the diary is missing or broken
+    pending = LOCK.with_suffix(".pending")
+    # a leftover pending file means the last update got interrupted
+    if pending.exists() and json.loads(pending.read_text())["packages"] != versions():
+        pending.replace(LOCK)
+    before, old_pacnews = versions(), pacnews()
+    pending.write_text(json.dumps({"date": time.strftime("%Y-%m-%d %H:%M"),
+                                   "diary": DIARY.read_text(),
+                                   "packages": before}, indent=1))
+    try:
+        pacman("-Syu")
+    finally:
+        # runs even if pacman fails, and only replaces the lock if something changed
+        after = versions()
+        if after == before:
+            pending.unlink()
+        else:
+            pending.replace(LOCK)
+            for name in sorted(before.keys() | after.keys()):
+                old, new = before.get(name), after.get(name)
+                if old != new:
+                    print(f"  {name}: {old or 'new'} -> {new or 'removed'}")
+            print(f"old state saved in {LOCK}")
+        for path, mtime in pacnews().items():
+            if old_pacnews.get(path) != mtime:
+                print(f"new config to merge: {path}")
+
+
 def cmd_diff(args):
     diary = load()
     explicit = query("-Qqe")
@@ -165,6 +206,7 @@ def main():
         if name != "drop":
             s.add_argument("--why", default="")
     sub.add_parser("sweep", help="remove everything on probation")
+    sub.add_parser("up", help="update everything, remember the old state")
     sub.add_parser("diff", help="show drift, change nothing")
     sub.add_parser("hook")
     args = p.parse_args()
@@ -172,7 +214,7 @@ def main():
     if args.cmd != "diff" and os.geteuid() != 0 and "KEPT_DIARY" not in os.environ:
         die(f"needs root: sudo kept {args.cmd}")
     commands = {"init": cmd_init, "keep": cmd_keep, "drop": cmd_drop,
-                "diff": cmd_diff, "sweep": cmd_sweep, "hook": cmd_hook,
+                "diff": cmd_diff, "sweep": cmd_sweep, "up": cmd_up, "hook": cmd_hook,
                 "add": lambda a: install(a, "keep"), "try": lambda a: install(a, "try")}
     commands[args.cmd](args)
 

@@ -17,6 +17,7 @@ A diary for the packages on your Arch box. v0, experimental. Needs `python`.
     sudo kept keep obs-studio
     sudo kept drop obs-studio
     sudo kept sweep
+    sudo kept up
     kept diff
 
 The diary lives in `/etc/kept/system.toml`.
@@ -24,5 +25,5 @@ The diary lives in `/etc/kept/system.toml`.
 ## Limits in v0
 
 - `add` and `try` take repo packages only. Install AUR stuff with your helper, then `keep` it.
-- No `up` or `back` yet.
+- No `back` yet. `up` updates repo packages only, not AUR.
 - `kept` rewrites the diary, so comments you add by hand get lost. Use `--why`.
