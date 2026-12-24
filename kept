@@ -72,7 +72,7 @@ def install(args, section):
         if subprocess.run(["pacman", "-Si", "--", name], capture_output=True).returncode:
             die(f"'{name}' ain't a repo package (AUR and groups not supported in v0)")
     pacman("-S", "--needed", "--", *args.packages)
-    pacman("-D", "--asexplicit", "--", *args.packages)
+    pacman("-D", "-q", "--asexplicit", "--", *args.packages)
     for name in args.packages:
         old = forget(diary, name)
         diary[section][name] = args.why or old
@@ -86,7 +86,7 @@ def cmd_keep(args):
     for name in args.packages:
         if name not in installed:
             die(f"'{name}' ain't installed, use: sudo kept add {name}")
-    pacman("-D", "--asexplicit", "--", *args.packages)
+    pacman("-D", "-q", "--asexplicit", "--", *args.packages)
     for name in args.packages:
         old = forget(diary, name)
         diary["aur" if name in foreign else "keep"][name] = args.why or old
@@ -137,6 +137,8 @@ def cmd_hook(args):
     """Called by pacman with changed package names on stdin."""
     if os.environ.get("KEPT_RUNNING") or not DIARY.exists():
         return
+    if sys.stdin.isatty():
+        die("'hook' is for pacman, you don't run it by hand")
     targets = set(sys.stdin.read().split())
     diary = load()
     explicit = query("-Qqe")
@@ -145,7 +147,7 @@ def cmd_hook(args):
     gone = targets & set(diary["unsorted"]) - explicit
     for name in new:
         diary["unsorted"][name] = ""
-        print(f"kept: {name} ain't in the diary 👀  (sudo kept keep {name})")
+        print(f"kept: {name} ain't in the diary  (sudo kept keep {name})")
     for name in gone:
         del diary["unsorted"][name]
     if new or gone:
@@ -154,7 +156,7 @@ def cmd_hook(args):
 
 def main():
     p = argparse.ArgumentParser(prog="kept", description=__doc__)
-    sub = p.add_subparsers(dest="cmd", required=True)
+    sub = p.add_subparsers(dest="cmd", required=True, metavar="command")
     sub.add_parser("init", help="adopt the current system")
     for name, text in (("add", "install and keep"), ("try", "install on probation"),
                        ("keep", "keep an installed package"), ("drop", "remove")):
