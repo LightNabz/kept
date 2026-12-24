@@ -15,6 +15,7 @@ A diary for the packages on your Arch box. v0, experimental. Needs `python`.
     sudo kept add neovim --why "daily driver"
     sudo kept try obs-studio
     sudo kept keep obs-studio
+    sudo kept why neovim "still the daily driver"
     sudo kept drop obs-studio
     sudo kept sweep
     sudo kept up

@@ -94,6 +94,18 @@ def cmd_keep(args):
     save(diary)
 
 
+def cmd_why(args):
+    diary = load()
+    homes = {}
+    for name in args.packages:
+        homes[name] = next((x for x in ("keep", "aur", "try") if name in diary[x]), None)
+        if not homes[name]:
+            die(f"'{name}' ain't sorted yet, use: sudo kept keep {name} --why ...")
+    for name, section in homes.items():
+        diary[section][name] = args.reason
+    save(diary)
+
+
 def cmd_drop(args):
     diary = load()
     present = sorted(query("-Qq") & set(args.packages))
@@ -263,6 +275,9 @@ def main():
         s.add_argument("packages", nargs="+")
         if name != "drop":
             s.add_argument("--why", default="")
+    s = sub.add_parser("why", help="change the reason, nothing else")
+    s.add_argument("packages", nargs="+")
+    s.add_argument("reason")
     sub.add_parser("sweep", help="remove everything on probation")
     sub.add_parser("up", help="update everything, remember the old state")
     sub.add_parser("back", help="undo the last update")
@@ -272,7 +287,7 @@ def main():
 
     if args.cmd != "diff" and os.geteuid() != 0 and "KEPT_DIARY" not in os.environ:
         die(f"needs root: sudo kept {args.cmd}")
-    commands = {"init": cmd_init, "keep": cmd_keep, "drop": cmd_drop,
+    commands = {"init": cmd_init, "keep": cmd_keep, "why": cmd_why, "drop": cmd_drop,
                 "diff": cmd_diff, "sweep": cmd_sweep, "up": cmd_up, "back": cmd_back, "hook": cmd_hook,
                 "add": lambda a: install(a, "keep"), "try": lambda a: install(a, "try")}
     commands[args.cmd](args)
