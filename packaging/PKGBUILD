@@ -1,5 +1,5 @@
 pkgname=kept-git
-pkgver=r5.bbb9548
+pkgver=r6.c74c5e4
 pkgrel=1
 pkgdesc="A diary for the packages on your Arch box"
 arch=('any')
