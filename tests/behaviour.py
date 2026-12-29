@@ -17,6 +17,11 @@ if Path(sys.argv[0]).name == "systemctl":
     if op == "enable": on += [u for u in names if u not in on]
     if op == "disable": [on.remove(u) for u in names if u in on]
     state.write_text(json.dumps(s)); sys.exit()
+if Path(sys.argv[0]).name == "git":
+    d = Path(a[-1].rsplit("/", 1)[1][:-4]); d.mkdir(); (d / "PKGBUILD").write_text("pkgname=" + d.name); sys.exit()
+if Path(sys.argv[0]).name == "makepkg":
+    paru = root / "paru"; paru.write_text((root / "pacman").read_text()); paru.chmod(0o755)
+    s["packages"][Path.cwd().name] = "1-1"; s["foreign"].append(Path.cwd().name); state.write_text(json.dumps(s)); sys.exit()
 if Path(sys.argv[0]).name == "pacman-conf": print(root / "cache"); sys.exit()
 pk = s["packages"]
 tool = Path(sys.argv[0]).name
@@ -32,6 +37,7 @@ elif op == "-Si": sys.exit(names[0] not in s["repo"])
 else:
     with (root / "log").open("a") as f: f.write(" ".join(a) + "\\n")
     if op == "-S": pk.update({{n: {{**s["repo"], **s["aur"]}}[n] for n in names}})
+    if op == "-S": s["foreign"] += [n for n in names if n in s["aur"]]
     if op in ("-R", "-Rs"): [pk.pop(n) for n in names]
     if op == "-Syu": pk.update(s["upgrade"])
     if op == "-U":
@@ -48,7 +54,7 @@ class Kept(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         (self.root / "cache").mkdir()
-        for tool in ("pacman", "pacman-conf", "paru", "systemctl"):
+        for tool in ("pacman", "pacman-conf", "paru", "systemctl", "git", "makepkg"):
             (self.root / tool).write_text(FAKE)
             (self.root / tool).chmod(0o755)
         (self.root / "sudo").write_text('#!/bin/sh\nexec "$@"\n')
@@ -161,6 +167,16 @@ class Kept(unittest.TestCase):
         self.assertEqual(self.diary()["keep"]["obs"], "stream")
         self.assertNotIn("ghost", self.diary()["keep"])
         self.assertEqual(self.diary()["services"], {"sshd.service": "remote"})
+
+    @unittest.skipIf(os.geteuid() == 0, "AUR is off as root")
+    def test_apply_bootstraps_helper(self):
+        (self.root / "paru").unlink()
+        self.set(repo={"git": "1-1", "base-devel": "1-1"})
+        wanted = self.root / "wanted.toml"
+        wanted.write_text('[aur]\nbrave-bin = "browser"\n')
+        self.run_kept("apply", str(wanted), stdin="y\ny\ny\n")
+        self.assertIn("paru", self.packages())
+        self.assertEqual(self.diary()["aur"]["brave-bin"], "browser")
 
 
 if __name__ == "__main__":

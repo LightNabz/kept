@@ -39,5 +39,6 @@ The diary lives in `/etc/kept/system.toml`.
     kept apply old-system.toml
 
 `apply` only adds: it installs listed packages and enables listed services after you say yes.
+No AUR helper yet? It offers to build one first, and shows you the PKGBUILD.
 `kept enable sshd` and `kept disable sshd` record system services. User services and config files aren't covered.
 `kept log` shows diary changes made by kept (not hand edits).

@@ -324,12 +324,66 @@ fn disable(p: &Paths, units: Vec<String>) -> Result {
     p.save(&d)
 }
 
+fn confirm(question: &str) -> Result<bool> {
+    print!("{question} [y/N] ");
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    Ok(answer.trim().eq_ignore_ascii_case("y"))
+}
+
+fn run_in(dir: &Path, program: &str, args: &[&str]) -> Result {
+    if !Command::new(program).args(args).current_dir(dir).status()?.success() {
+        return Err(format!("{program} didn't finish").into());
+    }
+    Ok(())
+}
+
+/// AUR packages need a helper, and the helper lives in the AUR too.
+fn bootstrap_helper(p: &Paths, want: &Diary) -> Result {
+    let name = ["paru", "paru-bin", "yay", "yay-bin"].into_iter().find(|h| want.aur.contains_key(*h)).unwrap_or("paru");
+    let cache = env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        .ok_or("no HOME, can't pick a build folder")?;
+    // same places paru and yay use, so `back` finds the built package
+    let root = cache.join(if name.starts_with("yay") { "yay" } else { "paru/clone" });
+    let dir = root.join(name);
+    println!("AUR packages need a helper and there ain't one.");
+    if !confirm(&format!("fetch {name} from the AUR (installs git and base-devel if missing)?"))? {
+        return Ok(());
+    }
+    let installed = query("-Qq")?;
+    let tools: Vec<String> = ["git", "base-devel"].iter().filter(|n| !installed.contains(**n)).map(|n| n.to_string()).collect();
+    if !tools.is_empty() {
+        install(p, Packages { packages: tools, why: "to build AUR stuff".into() }, false)?;
+    }
+    fs::create_dir_all(&root)?;
+    if dir.exists() {
+        run_in(&dir, "git", &["pull", "--ff-only"])?;
+    } else {
+        run_in(&root, "git", &["clone", &format!("https://aur.archlinux.org/{name}.git")])?;
+    }
+    println!("\n{}", fs::read_to_string(dir.join("PKGBUILD"))?);
+    if !confirm("that's the PKGBUILD. build and install it?")? {
+        return Ok(());
+    }
+    run_in(&dir, "makepkg", &["-si"])?;
+    record(p, &[name.to_string()], "AUR helper", "aur")
+}
+
 /// Make this system match a diary. Adds only, never removes.
 fn apply(p: &Paths, file: Option<PathBuf>) -> Result {
     p.load()?;
     let file = file.unwrap_or_else(|| p.diary.clone());
     let want: Diary = toml::from_str(&fs::read_to_string(&file).map_err(|e| format!("can't read {}: {e}", file.display()))?)
         .map_err(|e| format!("{} is broken: {e}", file.display()))?;
+    if !is_root() && helper().is_none() {
+        let have = query("-Qq")?;
+        if want.aur.keys().any(|n| !have.contains(n)) {
+            bootstrap_helper(p, &want)?;
+        }
+    }
     let installed = query("-Qq")?;
     let h = helper();
     let (mut install_these, mut skipped) = (vec![], vec![]);
@@ -363,12 +417,8 @@ fn apply(p: &Paths, file: Option<PathBuf>) -> Result {
     if !want.trial.is_empty() {
         println!("skipping {} package(s) on probation", want.trial.len());
     }
-    print!("apply? [y/N] ");
-    std::io::stdout().flush()?;
-    let mut answer = String::new();
-    std::io::stdin().read_line(&mut answer)?;
-    if !answer.trim().eq_ignore_ascii_case("y") {
-        println!("nothing changed");
+    if !confirm("apply?")? {
+        println!("nothing applied");
         return Ok(());
     }
 
