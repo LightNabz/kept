@@ -9,6 +9,14 @@ from pathlib import Path
 root = Path(os.environ["FAKE_ROOT"]); state = root / "state.json"
 s = json.loads(state.read_text()); a = sys.argv[1:]; op = a[0]
 names = [x for x in a[1:] if not x.startswith("-")]
+if Path(sys.argv[0]).name == "systemctl":
+    on = s.setdefault("enabled", [])
+    if op == "list-unit-files": print("".join(f"{{u}} enabled\\n" for u in on), end=""); sys.exit()
+    if op == "is-enabled": sys.exit(names[0] not in on)
+    if "bad.service" in names: sys.exit(1)
+    if op == "enable": on += [u for u in names if u not in on]
+    if op == "disable": [on.remove(u) for u in names if u in on]
+    state.write_text(json.dumps(s)); sys.exit()
 if Path(sys.argv[0]).name == "pacman-conf": print(root / "cache"); sys.exit()
 pk = s["packages"]
 tool = Path(sys.argv[0]).name
@@ -40,7 +48,7 @@ class Kept(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         (self.root / "cache").mkdir()
-        for tool in ("pacman", "pacman-conf", "paru"):
+        for tool in ("pacman", "pacman-conf", "paru", "systemctl"):
             (self.root / tool).write_text(FAKE)
             (self.root / tool).chmod(0o755)
         (self.root / "sudo").write_text('#!/bin/sh\nexec "$@"\n')
@@ -70,7 +78,7 @@ class Kept(unittest.TestCase):
         return json.loads((self.root / "state.json").read_text())["packages"]
 
     def test_init(self):
-        self.assertEqual(self.diary(), {"keep": {"vim": ""}, "aur": {"yay": ""}, "try": {}, "unsorted": {}})
+        self.assertEqual(self.diary(), {"keep": {"vim": ""}, "aur": {"yay": ""}, "try": {}, "unsorted": {}, "services": {}})
         self.run_kept("init", ok=False)
 
     def test_try_keep_why(self):
@@ -130,6 +138,29 @@ class Kept(unittest.TestCase):
         (self.root / "cache" / "vim-0-1-any.pkg.tar.zst").touch()
         self.run_kept("back")
         self.assertEqual(self.packages()["vim"], "0-1")
+
+    def test_services_and_log(self):
+        self.run_kept("enable", "sshd", "--why", "remote")
+        self.assertEqual(self.diary()["services"], {"sshd.service": "remote"})
+        self.set(enabled=[])
+        self.assertIn("not enabled", self.run_kept("diff"))
+        self.run_kept("disable", "sshd")
+        self.assertEqual(self.diary()["services"], {})
+        log = self.run_kept("log")
+        self.assertIn("+ [services] sshd.service", log)
+        self.assertIn("- [services] sshd.service", log)
+
+    def test_apply(self):
+        wanted = self.root / "wanted.toml"
+        wanted.write_text('[keep]\nobs = "stream"\nghost = ""\n[services]\n"sshd.service" = "remote"\n')
+        self.run_kept("apply", str(wanted), stdin="n\n")
+        self.assertNotIn("obs", self.packages())
+        out = self.run_kept("apply", str(wanted), stdin="y\n")
+        self.assertIn("ghost", out)
+        self.assertIn("vim", self.packages())  # extras stay
+        self.assertEqual(self.diary()["keep"]["obs"], "stream")
+        self.assertNotIn("ghost", self.diary()["keep"])
+        self.assertEqual(self.diary()["services"], {"sshd.service": "remote"})
 
 
 if __name__ == "__main__":

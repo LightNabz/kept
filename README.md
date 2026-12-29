@@ -31,3 +31,13 @@ The diary lives in `/etc/kept/system.toml`.
 - `back` is one level of undo and needs the old files in pacman's cache. Configs and app data stay as they are.
 - After `back`, run `up` again before installing new packages, to avoid a partial upgrade.
 - `kept` rewrites the diary, so comments you add by hand get lost. Use `--why`.
+
+## Rebuild from a diary
+
+    kept init                 # on the fresh system
+    kept up
+    kept apply old-system.toml
+
+`apply` only adds: it installs listed packages and enables listed services after you say yes.
+`kept enable sshd` and `kept disable sshd` record system services. User services and config files aren't covered.
+`kept log` shows diary changes made by kept (not hand edits).

@@ -21,9 +21,14 @@ struct Diary {
     #[serde(rename = "try")]
     trial: Section,
     unsorted: Section,
+    services: Section,
 }
 
 impl Diary {
+    fn sections(&self) -> [(&'static str, &Section); 5] {
+        [("keep", &self.keep), ("aur", &self.aur), ("try", &self.trial), ("unsorted", &self.unsorted), ("services", &self.services)]
+    }
+
     fn written(&self) -> Names {
         [&self.keep, &self.aur, &self.trial, &self.unsorted]
             .iter()
@@ -202,15 +207,34 @@ impl Paths {
     }
 
     fn save(&self, d: &Diary) -> Result {
+        let changes = if self.diary.exists() {
+            // a broken old file just means nothing to compare against
+            self.load().map(|old| changes(&old, d)).unwrap_or_default()
+        } else {
+            vec![format!("diary started with {} entries", d.sections().iter().map(|(_, s)| s.len()).sum::<usize>())]
+        };
         let mut text = Vec::new();
-        for (title, section) in [("keep", &d.keep), ("aur", &d.aur), ("try", &d.trial), ("unsorted", &d.unsorted)] {
+        for (title, section) in d.sections() {
             text.push(format!("[{title}]"));
             for (name, why) in section {
                 text.push(format!("{} = {}", serde_json::to_string(name)?, serde_json::to_string(why)?));
             }
             text.push(String::new());
         }
-        write_state(&self.diary, &text.join("\n"))
+        write_state(&self.diary, &text.join("\n"))?;
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let mut log = fs::read_to_string(self.history()).unwrap_or_default();
+        let date = chrono::Local::now().format("%Y-%m-%d %H:%M");
+        for line in changes {
+            log.push_str(&format!("{date}  {line}\n"));
+        }
+        write_state(&self.history(), &log)
+    }
+
+    fn history(&self) -> PathBuf {
+        self.diary.with_file_name("history.log")
     }
 
     fn read_lock(&self, path: &Path) -> Result<Lock> {
@@ -234,6 +258,164 @@ impl Paths {
         }
         Ok(())
     }
+}
+
+/// What moved in, moved out, or got a new why.
+fn changes(old: &Diary, new: &Diary) -> Vec<String> {
+    let mut out = vec![];
+    for ((title, a), (_, b)) in old.sections().into_iter().zip(new.sections()) {
+        out.extend(a.keys().filter(|n| !b.contains_key(*n)).map(|n| format!("- [{title}] {n}")));
+        for (name, why) in b {
+            match a.get(name) {
+                None => out.push(format!("+ [{title}] {name}  {why}")),
+                Some(before) if before != why => out.push(format!("~ [{title}] {name}  {why}")),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// "sshd" means "sshd.service"
+fn unit(name: &str) -> String {
+    let typed = [".service", ".socket", ".timer", ".path", ".mount", ".target"].iter().any(|t| name.ends_with(t));
+    if typed { name.into() } else { format!("{name}.service") }
+}
+
+fn enabled_units() -> Result<Names> {
+    let out = output("systemctl", &["list-unit-files", "--state=enabled", "--no-legend", "--plain"])?;
+    if !out.status.success() {
+        return Err("can't list enabled services".into());
+    }
+    Ok(String::from_utf8(out.stdout)?.lines().filter_map(|l| l.split_whitespace().next()).map(String::from).collect())
+}
+
+fn is_enabled(name: &str) -> Result<bool> {
+    Ok(output("systemctl", &["is-enabled", "--quiet", "--", name])?.status.success())
+}
+
+fn systemctl(verb: &str, units: &[String]) -> Result {
+    if !elevated("systemctl").args([verb, "--"]).args(units).status()?.success() {
+        return Err(format!("systemctl {verb} didn't finish, diary unchanged").into());
+    }
+    Ok(())
+}
+
+fn enable(p: &Paths, units: Vec<String>, why: String) -> Result {
+    p.load()?;
+    let units: Vec<String> = units.iter().map(|u| unit(u)).collect();
+    systemctl("enable", &units)?;
+    let mut d = p.load()?;
+    for u in units {
+        let old = d.services.remove(&u).unwrap_or_default();
+        d.services.insert(u, if why.is_empty() { old } else { why.clone() });
+    }
+    p.save(&d)
+}
+
+fn disable(p: &Paths, units: Vec<String>) -> Result {
+    p.load()?;
+    let units: Vec<String> = units.iter().map(|u| unit(u)).collect();
+    systemctl("disable", &units)?;
+    let mut d = p.load()?;
+    for u in &units {
+        d.services.remove(u);
+    }
+    p.save(&d)
+}
+
+/// Make this system match a diary. Adds only, never removes.
+fn apply(p: &Paths, file: Option<PathBuf>) -> Result {
+    p.load()?;
+    let file = file.unwrap_or_else(|| p.diary.clone());
+    let want: Diary = toml::from_str(&fs::read_to_string(&file).map_err(|e| format!("can't read {}: {e}", file.display()))?)
+        .map_err(|e| format!("{} is broken: {e}", file.display()))?;
+    let installed = query("-Qq")?;
+    let h = helper();
+    let (mut install_these, mut skipped) = (vec![], vec![]);
+    for name in want.keep.keys().chain(want.aur.keys()).filter(|n| !installed.contains(*n)) {
+        let in_repo = output("pacman", &["-Si", "--", name])?.status.success();
+        let in_aur = match h {
+            Some(h) if !in_repo => output(h, &["-Si", "--aur", "--", name])?.status.success(),
+            _ => false,
+        };
+        if in_repo || in_aur { install_these.push(name.clone()) } else { skipped.push(name.clone()) }
+    }
+    let mut enable_these = vec![];
+    for u in want.services.keys() {
+        if !is_enabled(u)? {
+            enable_these.push(u.clone());
+        }
+    }
+    let written = want.written();
+    let extra: Vec<String> = query("-Qqe")?.difference(&written).cloned().collect();
+
+    for (title, names) in [
+        ("will install", &install_these),
+        ("will enable (starts on next boot)", &enable_these),
+        ("can't get (AUR needs paru or yay and a non-root user)", &skipped),
+        ("extra here, leaving them alone", &extra),
+    ] {
+        if !names.is_empty() {
+            println!("{title}:\n  {}", names.join("\n  "));
+        }
+    }
+    if !want.trial.is_empty() {
+        println!("skipping {} package(s) on probation", want.trial.len());
+    }
+    print!("apply? [y/N] ");
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    if !answer.trim().eq_ignore_ascii_case("y") {
+        println!("nothing changed");
+        return Ok(());
+    }
+
+    if !install_these.is_empty() {
+        install(p, Packages { packages: install_these, why: String::new() }, false)?;
+    }
+    // copy the whys over for everything that's really here now
+    let installed = query("-Qq")?;
+    let present: Vec<String> = want.keep.keys().chain(want.aur.keys()).filter(|n| installed.contains(*n)).cloned().collect();
+    if !present.is_empty() {
+        pacman(&["-D", "-q", "--asexplicit", "--"], &present)?;
+    }
+    // one unit at a time, so a missing one doesn't block the rest
+    let mut failed = vec![];
+    for u in &enable_these {
+        if systemctl("enable", std::slice::from_ref(u)).is_err() {
+            failed.push(u.clone());
+        }
+    }
+    let foreign = query("-Qqm")?;
+    let mut d = p.load()?;
+    for name in present {
+        let why = want.keep.get(&name).or_else(|| want.aur.get(&name)).cloned().unwrap_or_default();
+        let old = d.forget(&name);
+        let section = if foreign.contains(&name) { &mut d.aur } else { &mut d.keep };
+        section.insert(name, if why.is_empty() { old } else { why });
+    }
+    for (u, why) in want.services {
+        if !failed.contains(&u) {
+            d.services.insert(u, why);
+        }
+    }
+    p.save(&d)?;
+    if !failed.is_empty() {
+        return Err(format!("couldn't enable: {}", failed.join(", ")).into());
+    }
+    println!("applied");
+    Ok(())
+}
+
+fn log(p: &Paths) -> Result {
+    match fs::read_to_string(p.history()) {
+        Ok(text) => print!("{text}"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => println!("no history yet"),
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
 }
 
 #[derive(Parser)]
@@ -273,6 +455,22 @@ enum Cmd {
     Back,
     /// show drift, change nothing
     Diff,
+    /// install and enable what a diary lists
+    Apply { file: Option<PathBuf> },
+    /// enable services and write them down
+    Enable {
+        #[arg(required = true)]
+        units: Vec<String>,
+        #[arg(long, default_value = "")]
+        why: String,
+    },
+    /// disable services and forget them
+    Disable {
+        #[arg(required = true)]
+        units: Vec<String>,
+    },
+    /// show how the diary changed over time
+    Log,
     #[command(hide = true)]
     Hook,
 }
@@ -293,10 +491,11 @@ fn init(p: &Paths) -> Result {
     let d = Diary {
         keep: blank(query("-Qqen")?),
         aur: blank(query("-Qqem")?), // any non-repo package
+        services: blank(enabled_units()?),
         ..Default::default()
     };
     p.save(&d)?;
-    println!("adopted {} repo + {} foreign packages", d.keep.len(), d.aur.len());
+    println!("adopted {} repo + {} foreign packages, {} services", d.keep.len(), d.aur.len(), d.services.len());
     Ok(())
 }
 
@@ -608,7 +807,23 @@ fn diff(p: &Paths) -> Result {
         .cloned()
         .collect();
     let missing: Names = written.difference(&explicit).cloned().collect();
-    let report = [("on probation (try)", trial), ("unsorted", unsorted), ("in diary, not installed", missing)];
+    // diaries from before services existed have none, so don't flag every unit
+    let (mut off, mut untracked) = (Names::new(), Names::new());
+    if !d.services.is_empty() {
+        for u in d.services.keys() {
+            if !is_enabled(u)? {
+                off.insert(u.clone());
+            }
+        }
+        untracked = enabled_units()?.into_iter().filter(|u| !d.services.contains_key(u)).collect();
+    }
+    let report = [
+        ("on probation (try)", trial),
+        ("unsorted", unsorted),
+        ("in diary, not installed", missing),
+        ("in diary, not enabled", off),
+        ("enabled, not in diary", untracked),
+    ];
     for (title, names) in &report {
         if !names.is_empty() {
             println!("{title}:");
@@ -679,6 +894,10 @@ fn run(cmd: Cmd) -> Result {
         Cmd::Up => up(p),
         Cmd::Back => back(p),
         Cmd::Diff => diff(p),
+        Cmd::Apply { file } => apply(p, file),
+        Cmd::Enable { units, why } => enable(p, units, why),
+        Cmd::Disable { units } => disable(p, units),
+        Cmd::Log => log(p),
         Cmd::Hook => hook(p),
     }
 }
